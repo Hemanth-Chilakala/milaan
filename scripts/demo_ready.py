@@ -92,7 +92,6 @@ def check(url="http://127.0.0.1:8501"):
             page.get_by_role("heading", name="Full month close", exact=True).wait_for(timeout=60000)
             for name, title in (
                 ("Exceptions queue", "Exceptions queue"),
-                ("Exception detail", "Exception detail"),
                 ("Accuracy & performance", "Accuracy & performance"),
                 ("How it works", "How Milaan works"),
                 ("Close overview", "Full month close"),
@@ -104,8 +103,14 @@ def check(url="http://127.0.0.1:8501"):
                 )
                 if page.get_by_text("Let’s reconnect your workspace", exact=False).count():
                     raise RuntimeError("A dashboard page could not query its evidence.")
+            page.get_by_role("button", name="Review the 37-payment batch").click()
+            page.get_by_text("One settlement, every receipt", exact=True).wait_for(timeout=60000)
+            page.get_by_text("Record a decision", exact=True).wait_for(timeout=60000)
+            if page.get_by_text("Let’s reconnect your workspace", exact=False).count():
+                raise RuntimeError("The exception panel could not query its evidence.")
             browser.close()
         passed("Every dashboard page responds; read caches warmed")
+        passed("Queue evidence panel opens the 37-payment batch")
     except Exception:
         report["errors"].append(
             "Browser warm-up failed. Check dashboard output and install the dev browser: .venv/bin/python -m playwright install --with-deps chromium"

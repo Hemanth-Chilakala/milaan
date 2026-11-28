@@ -92,6 +92,13 @@ def navigate(page, name, title):
     settle(page)
 
 
+def panel_top(page):
+    page.locator(".st-key-panel_detail").first.evaluate(
+        "el => { for (const x of [el, ...el.querySelectorAll('*')]) { if (x.scrollHeight > x.clientHeight + 5 && getComputedStyle(x).overflowY !== 'visible') x.scrollTop = 0; } }"
+    )
+    page.wait_for_timeout(300)
+
+
 def screenshot_2x(page, folder, name, selector=None):
     box = (
         page.locator(selector).first.bounding_box()
@@ -364,25 +371,23 @@ def workflow(page, folder, names, display, width, height, dsf, fps):
                     assert snapshot(c)["STATUS"] == "READY"
         elif name == "S05_queue":
             navigate(page, "Exceptions queue", "Exceptions queue")
-        elif name in {"S06_showcase_detail", "S07_decision"}:
-            navigate(page, "Exception detail", "Exception detail")
-            page.get_by_role("textbox", name="Exception ID", exact=True).fill(showcase_id())
-            page.get_by_role("textbox", name="Exception ID", exact=True).press("Enter")
-            page.get_by_role(
-                "heading", name="Gateway receipt missing from ledger", exact=True
-            ).wait_for(timeout=60000)
-            settle(page)
-            if name == "S07_decision":
-                page.get_by_role("textbox", name="Decision note").fill(
-                    "Reviewed bank credit, 37 gateway payments and 36 receipts. Verify the missing receipt before approved posting."
-                )
-                page.locator(".st-key-panel_decision").scroll_into_view_if_needed()
-                page.wait_for_timeout(600)
+            if page.locator(".st-key-panel_close button").count():
+                page.locator(".st-key-panel_close button").first.click()
+                settle(page)
+        elif name == "S06_showcase_detail":
+            page.get_by_text("One settlement, every receipt", exact=True).wait_for(timeout=60000)
+            panel_top(page)
+        elif name == "S07_decision":
+            page.get_by_role("textbox", name="Decision note").fill(
+                "Reviewed bank credit, 37 gateway payments and 36 receipts. Verify the missing receipt before approved posting."
+            )
+            page.locator(".st-key-panel_decision").scroll_into_view_if_needed()
+            page.wait_for_timeout(600)
         elif name == "S08_accuracy":
             navigate(page, "Accuracy & performance", "Accuracy & performance")
         elif name == "S09_how_it_works":
             navigate(page, "How it works", "How Milaan works")
-        if name != "S07_decision":
+        if name not in {"S06_showcase_detail", "S07_decision"}:
             page.get_by_test_id("stMain").evaluate("e=>e.scrollTo(0,0)")
         page.wait_for_timeout(600)
         shot = Shot(page, folder, name, display, width, height, dsf, fps)
@@ -396,51 +401,71 @@ def workflow(page, folder, names, display, width, height, dsf, fps):
             for i in range(page.locator(".metric-card").count()):
                 shot.hover(page.locator(".metric-card").nth(i), f"KPI tile {i + 1}")
         elif name == "S05_queue":
-            shot.hold(3)
-            shot.scroll(260)
-            shot.scroll(-260)
-            shot.click(page.get_by_role("combobox", name="Category", exact=True), "Category filter")
+            shot.hold(4)
+            table = page.get_by_test_id("stDataFrame").first.bounding_box()
+            first_row = [table["x"] + 18, table["y"] + 54]
+            page.mouse.move(table["x"] + table["width"] / 2, first_row[1], steps=25)
+            shot.record(
+                "hover",
+                target="Top exception row",
+                bbox_css=[table["x"], table["y"] + 36, table["width"], 35],
+            )
+            shot.hold(2)
+            page.mouse.move(*first_row, steps=15)
+            shot.record(
+                "click",
+                target="Open top exception",
+                bbox_css=[first_row[0] - 10, first_row[1] - 10, 20, 20],
+            )
+            page.mouse.click(*first_row)
+            page.get_by_text("Record a decision", exact=True).wait_for(timeout=60000)
+            settle(page)
+            shot.hold(6)
+            shot.click(page.locator(".st-key-panel_next button").first, "Next exception")
+            settle(page)
+            shot.hold(4)
             shot.click(
-                page.get_by_role("option", name="Gateway receipt missing from ledger", exact=True),
+                page.get_by_test_id("stButtonGroup").get_by_text(
+                    "Gateway receipt missing from ledger", exact=False
+                ),
                 "Missing in ledger",
             )
             shot.record("filter_change", filter="category", value="MISSING_IN_LEDGER")
             settle(page)
-            table = page.get_by_test_id("stDataFrame").first.bounding_box()
-            shot.hold(1.5)
-            row_box = [table["x"], table["y"] + 36, table["width"], 35]
-            x, y = table["x"] + table["width"] / 2, table["y"] + 53
-            page.mouse.move(x, y, steps=25)
-            shot.record("mouse_move", to_css=[x, y])
-            shot.record("hover", target="Top exception row", bbox_css=row_box)
             shot.hold(2)
-            shot.hold(3)
+            table = page.get_by_test_id("stDataFrame").first.bounding_box()
+            first_row = [table["x"] + 18, table["y"] + 54]
+            page.mouse.move(*first_row, steps=25)
+            shot.record(
+                "click",
+                target="Open the 37-payment batch",
+                bbox_css=[first_row[0] - 10, first_row[1] - 10, 20, 20],
+            )
+            page.mouse.click(*first_row)
+            page.get_by_text("One settlement, every receipt", exact=True).wait_for(timeout=60000)
+            settle(page)
+            shot.hold(4)
         elif name == "S06_showcase_detail":
             screenshot_2x(page, folder, f"{name}_sources")
-            screenshot_2x(page, folder, f"{name}_source_comparison", ".batch-comparison")
-            shot.hold(5)
-            shot.scroll(350)
-            screenshot_2x(page, folder, f"{name}_equation", "#settlement-equation")
-            shot.hold(4)
-            shot.scroll(220)
             screenshot_2x(page, folder, f"{name}_explanation", "#explanation-callout")
+            shot.hold(8)
+            shot.scroll(380)
+            screenshot_2x(page, folder, f"{name}_source_comparison", "#batch-trio")
+            screenshot_2x(page, folder, f"{name}_equation", "#settlement-equation")
             shot.hold(9)
-            payments = page.get_by_text("Inspect all 37 gateway payments", exact=True)
-            shot.scroll(220)
-            shot.click(payments, "Inspect all 37 gateway payments")
-            settle(page)
-            shot.hold(3)
-            table = page.get_by_test_id("stDataFrame").first
-            table.scroll_into_view_if_needed()
-            screenshot_2x(page, folder, f"{name}_gateway_payments", '[data-testid="stDataFrame"]')
-            box = table.bounding_box()
+            shot.scroll(260)
+            screenshot_2x(page, folder, f"{name}_gateway_payments", "#batch-payments")
+            shot.hold(4)
+            box = page.locator("#batch-payments").bounding_box()
             page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=25)
-            shot.record("scroll_start", target="37 gateway payments", delta_css=1400)
-            for _ in range(40):
+            shot.record("scroll_start", target="37 gateway payments", delta_css=1000)
+            for _ in range(30):
                 page.mouse.wheel(0, 35)
                 page.wait_for_timeout(150)
             shot.record("scroll_end", target="37 gateway payments")
-            shot.hold(3)
+            shot.hold(2)
+            shot.scroll(420)
+            shot.hold(5)
         elif name == "S07_decision":
             shot.hold(3)
             shot.click(page.get_by_role("button", name="Accept", exact=False), "Accept")

@@ -21,7 +21,6 @@ def main():
         for label, filename, title in [
             ("Close overview", "home", "Full month close"),
             ("Exceptions queue", "queue", "Exceptions queue"),
-            ("Exception detail", "detail", "Exception detail"),
             ("Accuracy & performance", "accuracy", "Accuracy & performance"),
             ("How it works", "architecture", "How Milaan works"),
         ]:

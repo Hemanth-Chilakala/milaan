@@ -31,7 +31,6 @@ from milaan.pipeline import PASSES, recon
 PAGES = {
     "Close overview": ":material/dashboard:",
     "Exceptions queue": ":material/format_list_bulleted:",
-    "Exception detail": ":material/compare_arrows:",
     "Accuracy & performance": ":material/monitoring:",
     "How it works": ":material/account_tree:",
 }
@@ -47,6 +46,26 @@ def cached_summary(scope_name="month"):
 def cached_read(sql, params, scope_name):
     with scope(scope_name):
         return query(sql, params)
+
+
+@st.cache_data(ttl=5)
+def cached_queue_summary(scope_name):
+    with scope(scope_name):
+        return analytics.queue_summary()
+
+
+@st.cache_data(ttl=5)
+def cached_filter_counts(category, scope_name):
+    with scope(scope_name):
+        return analytics.filter_counts(category)
+
+
+def read_queue_summary():
+    return cached_queue_summary(current_scope())
+
+
+def read_filter_counts(category):
+    return cached_filter_counts(category, current_scope())
 
 
 def read(sql, params=None):
@@ -158,6 +177,7 @@ def render():
             ["Today's close", "Full month (10M)"],
             index=1,
             key="reconciliation_mode",
+            on_change=scope_changed,
         )
         if selected_mode == "Today's close":
             selected_date = st.text_input("Close date", value="14 Oct 2026", key="close_date_text")
@@ -215,7 +235,6 @@ def render():
         views = {
             "Close overview": home,
             "Exceptions queue": queue,
-            "Exception detail": exception_detail,
             "Accuracy & performance": accuracy,
             "How it works": how,
         }
@@ -456,8 +475,8 @@ def home_content(data):
     if data["EXCEPTIONS"] and current_scope() == "month":
         st.button(
             "Review the 37-payment batch",
-            on_click=navigate,
-            args=("Exception detail", showcase_id()),
+            on_click=open_exception,
+            args=(showcase_id(), "MISSING_IN_LEDGER"),
             icon=":material/compare_arrows:",
         )
     left, right = st.columns([1.5, 1], gap="medium")
@@ -509,8 +528,8 @@ def home_content(data):
                         "Review exception",
                         key="review_" + row["EXCEPTION_ID"],
                         width="stretch",
-                        on_click=navigate,
-                        args=("Exception detail", row["EXCEPTION_ID"]),
+                        on_click=open_exception,
+                        args=(row["EXCEPTION_ID"], "All"),
                     )
         else:
             markup(
@@ -518,303 +537,431 @@ def home_content(data):
             )
 
 
+REVIEW_LABELS = {"ACCEPT": "Accepted", "REJECT": "Rejected", "ASSIGN": "Assigned"}
+QUEUE_FILTERS = {
+    "filter_channel": "All",
+    "filter_age": "All",
+    "filter_amount": "All",
+    "filter_review": "All",
+    "filter_search": "",
+}
+
+
+def open_exception(identifier, category=None):
+    """Open an exception in the queue's evidence panel (used by the overview page)."""
+    st.session_state["workspace"] = "Exceptions queue"
+    st.session_state["queue_selected"] = identifier
+    st.session_state["queue_revision"] = st.session_state.get("queue_revision", 0) + 1
+    if category is not None:
+        st.session_state.update(QUEUE_FILTERS)
+        st.session_state["filter_category"] = category
+        st.session_state["queue_page"] = 1
+
+
+def scope_changed():
+    # Each scope has its own run and exceptions: show its close and drop a panel from the other scope.
+    st.session_state["workspace"] = "Close overview"
+    st.session_state.pop("queue_selected", None)
+
+
+def close_panel():
+    st.session_state.pop("queue_selected", None)
+    st.session_state["queue_revision"] = st.session_state.get("queue_revision", 0) + 1
+
+
+def select_exception(identifier):
+    st.session_state["queue_selected"] = identifier
+    st.session_state["queue_revision"] = st.session_state.get("queue_revision", 0) + 1
+
+
+def clear_filters():
+    st.session_state.update(QUEUE_FILTERS)
+    st.session_state["filter_category"] = "All"
+    st.session_state["queue_page"] = 1
+
+
+def indian(number):
+    digits = str(int(number))
+    head, tail = digits[:-3], digits[-3:]
+    groups = []
+    while head:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    return ",".join(groups + [tail]) if groups else tail
+
+
+def counted(name, count):
+    return f"{name}  ·  {indian(count)}" if count is not None else name
+
+
 def queue(data):
     header(
         "Exceptions queue",
-        "Start with the highest-impact breaks. Select a row to inspect its evidence.",
+        "Start with the highest-impact breaks. Select a row: its evidence opens beside the queue.",
         data,
     )
+    info = read_queue_summary()
+    categories = info["CATEGORIES"]
+    total = sum(r["N"] for r in categories)
+    high = sum(r["N"] for r in categories if r["RISK_WEIGHT"] >= 5)
+    unidentified = sum(
+        int(r["AMOUNT_PAISE"]) for r in categories if r["CATEGORY"] == "UNIDENTIFIED_CREDIT"
+    )
+    pending = data.get("LIVE", {}).get("OPEN_PAISE", data["OPEN_PAISE"])
+    markup(
+        '<div class="queue-kpis">'
+        + "".join(
+            f'<div class="queue-kpi"><div class="l">{esc(t)}</div><div class="v {tone}">{esc(v)}</div><div class="n">{esc(n)}</div></div>'
+            for t, v, tone, n in (
+                ("Open exceptions", indian(total), "", "Left after automatic matching"),
+                (
+                    "High risk",
+                    indian(high),
+                    "red",
+                    "NACH returns posted as paid + receipts missing from bank",
+                ),
+                (
+                    "Receipts awaiting a match",
+                    compact_money(pending),
+                    "amber",
+                    f"Plus {compact_money(unidentified)} of unidentified bank credits in suspense",
+                ),
+                (
+                    "Reviewed this run",
+                    indian(info["REVIEWED"]),
+                    "green",
+                    "Decisions saved to the Exasol audit trail",
+                ),
+            )
+        )
+        + "</div>"
+    )
     with st.container(border=True, key="panel_queue"):
-        filters = st.columns(4, gap="small")
-        categories = [
-            r["CATEGORY"]
-            for r in read('SELECT DISTINCT category FROM MILAAN_RES."EXCEPTION" ORDER BY category')
-        ]
-        category = filters[0].selectbox(
-            "Category",
-            ["All"] + categories,
-            format_func=lambda x: "All categories" if x == "All" else label(x),
+        names = {r["CATEGORY"]: r for r in categories}
+        options = ["All"] + [r["CATEGORY"] for r in categories]
+        if st.session_state.get("filter_category") not in options:
+            st.session_state["filter_category"] = "All"
+        st.pills(
+            "Issue",
+            options,
+            format_func=lambda x: (
+                f"All issues  {indian(total)}"
+                if x == "All"
+                else f"{label(x)}  {indian(names[x]['N'])}"
+            ),
             key="filter_category",
+            label_visibility="collapsed",
         )
-        channel = filters[1].selectbox(
-            "Channel", ["All", "UPI", "NACH", "PG", "NEFT"], key="filter_channel"
+        category = st.session_state.get("filter_category") or "All"
+        counts = read_filter_counts(category)
+        for key, value in QUEUE_FILTERS.items():
+            st.session_state.setdefault(key, value)
+        tools = st.columns(
+            [1.7, 1.15, 1.15, 1.25, 1, 0.5], gap="small", vertical_alignment="bottom"
         )
-        age = filters[2].selectbox(
-            "Business-day age", ["All", "0–1", "2–3", "4–7", "8+"], key="filter_age"
+        search = tools[0].text_input(
+            "Search",
+            key="filter_search",
+            placeholder="Search loan, receipt or payment ID",
+            label_visibility="collapsed",
         )
-        amount = filters[3].selectbox(
+        channel_names = {
+            "All": "All channels",
+            "UPI": "UPI",
+            "NACH": "NACH auto-debit",
+            "PG": "Payment gateway",
+            "NEFT": "NEFT",
+        }
+        channel = tools[1].selectbox(
+            "Channel",
+            list(channel_names),
+            format_func=lambda x: counted(
+                channel_names[x], None if x == "All" else counts.get("ch:" + x)
+            ),
+            key="filter_channel",
+        )
+        age = tools[2].selectbox(
+            "Business-day age",
+            ["All", "0–1", "2–3", "4–7", "8+"],
+            format_func=lambda x: counted(
+                "Any age" if x == "All" else x + " days",
+                None if x == "All" else counts.get("age:" + x),
+            ),
+            key="filter_age",
+        )
+        amount = tools[3].selectbox(
             "Amount",
             ["All", "Below ₹10,000", "₹10,000–₹25,000", "Above ₹25,000"],
+            format_func=lambda x: counted(
+                "Any amount" if x == "All" else x, None if x == "All" else counts.get("amt:" + x)
+            ),
             key="filter_amount",
         )
-        signature = (category, channel, age, amount)
+        review = tools[4].selectbox(
+            "Review status",
+            ["All", "Not reviewed", "Accepted", "Rejected", "Assigned"],
+            format_func=lambda x: "Any status" if x == "All" else x,
+            key="filter_review",
+        )
+        tools[5].button("Clear", on_click=clear_filters, width="stretch", key="queue_clear")
+        signature = (category, channel, age, amount, review, search.strip())
         if st.session_state.get("filter_signature") != signature:
             st.session_state["queue_page"] = 1
             st.session_state["filter_signature"] = signature
         page = st.session_state.setdefault("queue_page", 1)
-        rows = analytics.exceptions(category, channel, age, amount, (page - 1) * 50)
-        section("Priority order", f"Page {page} · up to 50 items")
-        if not rows:
-            markup(
-                '<div class="empty-state"><strong>No exceptions in this view</strong>Try a different category, channel, age or amount filter.</div>'
-            )
+        rows = analytics.queue_rows(category, channel, age, amount, review, search, (page - 1) * 50)
+        matching = int(rows[0]["TOTAL_ROWS"]) if rows else 0
+        selected_id = st.session_state.get("queue_selected")
+        if selected_id:
+            left, right = st.columns([1.4, 1], gap="medium")
         else:
-            display = [
-                {
-                    "Exception": r["EXCEPTION_ID"],
-                    "Issue": label(r["CATEGORY"]),
-                    "Loan": r["LOAN_ID"] or "Unidentified",
-                    "Channel": r["CHANNEL"],
-                    "Amount": rupees(r["AMOUNT_PAISE"]),
-                    "Age": f"{r['AGE_BUSINESS_DAYS']} days",
-                    "Review status": {
-                        "ACCEPT": "Accepted",
-                        "REJECT": "Rejected",
-                        "ASSIGN": "Assigned",
-                    }.get(r.get("REVIEW_ACTION"), "Not reviewed"),
-                }
-                for r in rows
-            ]
-            chosen = st.dataframe(
-                display,
-                width="stretch",
-                height=420,
-                hide_index=True,
-                on_select="rerun",
-                selection_mode="single-row",
-                key=f"queue_table_{signature}_{page}_{st.session_state.get('queue_revision', 0)}",
-                column_config={
-                    "Exception": st.column_config.TextColumn(width=125),
-                    "Issue": st.column_config.TextColumn(width=245),
-                    "Loan": st.column_config.TextColumn(width=105),
-                    "Channel": st.column_config.TextColumn(width=70),
-                    "Amount": st.column_config.TextColumn(width=110),
-                    "Age": st.column_config.TextColumn(width=75),
-                    "Review status": st.column_config.TextColumn(width=110),
-                },
+            left, right = st.container(), None
+        with left:
+            if not rows:
+                markup(
+                    '<div class="empty-state"><strong>No exceptions in this view</strong>Try a different issue, channel, age, amount or search.</div>'
+                )
+            else:
+                queue_table(
+                    rows, selected_id, compact=bool(selected_id), page=page, signature=signature
+                )
+            foot = st.columns([2.4, 1, 1], gap="small", vertical_alignment="center")
+            last = min(page * 50, matching)
+            foot[0].caption(
+                f"Showing {indian((page - 1) * 50 + 1)}–{indian(last)} of {indian(matching)} · priority = amount × max(age, 1) × risk weight"
+                if rows
+                else "Priority = amount × max(business-day age, 1) × risk weight."
             )
-            selected = chosen.selection.rows
-            if selected:
-                identifier = rows[selected[0]]["EXCEPTION_ID"]
-                navigate("Exception detail", identifier)
+            if foot[1].button(
+                "Previous", width="stretch", disabled=page == 1, icon=":material/chevron_left:"
+            ):
+                st.session_state["queue_page"] = page - 1
                 st.rerun()
-        foot = st.columns([3, 1, 1], gap="small", vertical_alignment="center")
-        foot[0].caption("Priority = amount × max(business-day age, 1) × risk weight.")
-        if foot[1].button(
-            "Previous", width="stretch", disabled=page == 1, icon=":material/chevron_left:"
-        ):
-            st.session_state["queue_page"] = page - 1
-            st.rerun()
-        if foot[2].button(
-            "Next", width="stretch", disabled=len(rows) < 50, icon=":material/chevron_right:"
-        ):
-            st.session_state["queue_page"] = page + 1
-            st.rerun()
-    if rows:
-        with st.expander("Open by exception ID"):
-            choice = st.selectbox("Select an exception", [r["EXCEPTION_ID"] for r in rows])
-            st.button(
-                "Open selected exception",
-                type="primary",
-                on_click=navigate,
-                args=("Exception detail", choice),
-            )
+            if foot[2].button(
+                "Next", width="stretch", disabled=last >= matching, icon=":material/chevron_right:"
+            ):
+                st.session_state["queue_page"] = page + 1
+                st.rerun()
+        if right is not None:
+            with right:
+                exception_panel(selected_id, [r["EXCEPTION_ID"] for r in rows])
     markup(
         '<div class="insight">Returned NACH debits and receipts missing from the bank carry a higher risk weight. A review decision is recorded separately from an approved accounting posting.</div>'
     )
 
 
-def source_card(title, records, category):
-    status = "Record found" if records else "No record"
-    tone = (
-        "green"
-        if records
-        else ("amber" if title == "Ledger" and category == "MISSING_IN_LEDGER" else "")
-    )
-    content = f'<div class="evidence-card"><div class="evidence-head">{esc(title)}<span class="chip {tone}">{status}</span></div>'
-    if not records:
-        text = (
-            "This gateway payment has no corresponding receipt in the ledger."
-            if title == "Ledger" and category == "MISSING_IN_LEDGER"
-            else "This exception has no linked record from this source."
-        )
-        return (
-            content
-            + f'<div class="evidence-empty"><strong>{"Receipt missing" if title == "Ledger" and category == "MISSING_IN_LEDGER" else "No linked evidence"}</strong>{esc(text)}</div></div>'
-        )
-    field_names = {
-        "LEDGER_ID": "Receipt ID",
-        "LOAN_ID": "Loan",
-        "CUSTOMER_NAME": "Customer",
-        "AMOUNT_PAISE": "Receipt amount",
-        "CREDIT_PAISE": "Bank credit",
-        "DEBIT_PAISE": "Bank debit",
-        "GROSS_PAISE": "Payment amount",
-        "FEE_PAISE": "Gateway fee",
-        "GST_ON_FEE_PAISE": "GST on fee",
-        "NET_PAISE": "Net payment",
-        "BANK_TXN_ID": "Transaction ID",
-        "BANK_REF": "Bank reference",
-        "PG_PAYMENT_ID": "Payment ID",
-        "ORDER_REF": "Loan reference",
-        "SETTLEMENT_BATCH_ID": "Settlement batch",
-        "SETTLEMENT_UTR": "Settlement reference",
-        "NARRATION": "Bank narration",
-        "UMRN": "Mandate reference",
-    }
-    content += '<div class="evidence-body">'
-    for record in records:
-        for key, value in record.items():
-            if key.endswith("PAISE"):
-                value = rupees(value)
-            elif key.endswith("DATE"):
-                value = business_date(value)
-            attention = (
-                key in ("STATUS", "RETURN_REASON") and category == "NACH_BOUNCE_MISPOSTED"
-            ) or (key in ("AMOUNT_PAISE", "CREDIT_PAISE") and category == "PARTIAL_PAYMENT")
-            content += f'<div class="field {"attention" if attention else ""}"><div class="field-label">{esc(field_names.get(key, key.replace("_", " ").capitalize()))}</div><div class="field-value">{esc(value)}</div></div>'
-    return content + "</div></div>"
+def queue_table(rows, selected_id, compact, page, signature):
+    import pandas as pd
 
-
-def exception_detail(data):
-    header(
-        "Exception detail",
-        "Compare the source evidence, understand the break and record your review.",
-        data,
-    )
-    top = st.columns([1, 3], vertical_alignment="center")
-    top[0].button(
-        "Back to queue",
-        icon=":material/arrow_back:",
-        on_click=navigate,
-        args=("Exceptions queue",),
-        width="stretch",
-    )
-    if "detail_identifier" not in st.session_state:
-        st.session_state["detail_identifier"] = st.session_state.get("exception_id", "")
-    identifier = top[1].text_input(
-        "Exception ID",
-        key="detail_identifier",
-        label_visibility="collapsed",
-        placeholder="Choose an exception from the queue",
-    )
-    if not identifier:
-        markup(
-            '<div class="empty-state"><strong>Select an exception to get started</strong>Open the queue and click a row to compare its source records.</div>'
-        )
-        return
-    row = analytics.detail(identifier)
-    if not row:
-        st.warning(
-            "This exception is not in the current run. Return to the queue to choose a current item."
-        )
-        return
-    evidence = json.loads(row["EVIDENCE"])
-    st.subheader(label(row["CATEGORY"]))
-    metrics(
+    frame = pd.DataFrame(
         [
-            (
-                "Amount to review",
-                rupees(row["AMOUNT_PAISE"]),
-                "INR · exact amount",
-                "amber",
-                rupees(row["AMOUNT_PAISE"]),
-            ),
-            (
-                "Loan",
-                row["LOAN_ID"] or "Unidentified",
-                row["CHANNEL"] + " collection",
-                "",
-                row["LOAN_ID"],
-            ),
-            (
-                "Age",
-                f"{row['AGE_BUSINESS_DAYS']} days",
-                "Business days outstanding",
-                "",
-                row["AGE_BUSINESS_DAYS"],
-            ),
-            (
-                "Review priority",
-                "High risk" if row["RISK_WEIGHT"] >= 5 else "Needs review",
-                f"Risk weight · {row['RISK_WEIGHT']}",
-                "",
-                row["RISK_WEIGHT"],
-            ),
+            {
+                "#": indian(r["PRIORITY_RANK"]),
+                "Risk": "● High" if r["RISK_WEIGHT"] >= 5 else "● Review",
+                "Issue": label(r["CATEGORY"]),
+                "Loan": r["LOAN_ID"] or "Unidentified",
+                "Channel": r["CHANNEL"],
+                "Amount": rupees(r["AMOUNT_PAISE"]),
+                "Age": f"{r['AGE_BUSINESS_DAYS']} d",
+                "Review": REVIEW_LABELS.get(r.get("REVIEW_ACTION"), "Not reviewed"),
+                "Exception ID": r["EXCEPTION_ID"],
+            }
+            for r in rows
         ]
     )
-    batch = analytics.batch_evidence(evidence) if row["CATEGORY"] == "MISSING_IN_LEDGER" else {}
-    if batch:
-        section("One settlement. Every receipt.", "PayFast · verified source evidence")
-        markup(f"""<div class="batch-comparison">
-            <div class="evidence-card"><div class="evidence-head">Bank credit</div><div class="evidence-body"><div class="batch-number">{rupees(batch["BANK_CREDIT_PAISE"])}</div><div class="field"><div class="field-label">Value date</div><div class="field-value">{business_date(batch["VALUE_DATE"])}</div></div><div class="field"><div class="field-label">Bank reference</div><div class="field-value">{esc(batch["BANK_REF"])}</div></div></div></div>
-            <div class="evidence-card"><div class="evidence-head">Gateway batch</div><div class="evidence-body"><div class="batch-number">{batch["PAYMENT_COUNT"]} payments</div><div class="field"><div class="field-label">Gross collected</div><div class="field-value">{rupees(batch["GROSS_PAISE"])}</div></div><div class="field"><div class="field-label">Settlement batch</div><div class="field-value">{esc(batch["BATCH_ID"])}</div></div></div></div>
-            <div class="evidence-card"><div class="evidence-head">Ledger receipts</div><div class="evidence-body"><div class="batch-number">{batch["MATCHED_RECEIPTS"]} matched</div><div class="missing-receipt"><strong>Receipt missing</strong><br>{esc(row["LOAN_ID"])}<br>{rupees(row["AMOUNT_PAISE"])} · {row["CHANNEL"]}</div></div></div>
-            </div>""")
-        equation = [
-            (batch["GROSS_PAISE"], "Gross"),
-            (batch["FEE_PAISE"], "Fees"),
-            (batch["GST_PAISE"], "GST"),
-        ]
-        if batch["REFUND_PAISE"]:
-            # Gross includes negative refund rows; add them back for the collection total.
-            equation[0] = (batch["GROSS_PAISE"] + batch["REFUND_PAISE"], "Gross collections")
-            equation.append((batch["REFUND_PAISE"], "Refunds"))
-        pieces = []
-        for index, (amount, title) in enumerate(equation):
-            if index:
-                pieces.append('<span class="operator">−</span>')
-            pieces.append(f"<div><strong>{rupees(amount)}</strong><small>{title}</small></div>")
-        pieces.append(
-            f'<span class="operator">=</span><div><strong style="color:#158568">{rupees(batch["NET_PAISE"])}</strong><small>Bank credit</small></div>'
+    if compact:
+        frame = frame.drop(columns=["Channel", "Exception ID"])
+    ids = [r["EXCEPTION_ID"] for r in rows]
+
+    def shade(row):
+        chosen = ids[row.name] == selected_id
+        return ["background-color:#e3f2ea" if chosen else "" for _ in row]
+
+    styled = (
+        frame.style.apply(shade, axis=1)
+        .map(
+            lambda v: (
+                "color:#a14634;font-weight:600"
+                if v == "● High"
+                else "color:#926119;font-weight:600"
+            ),
+            subset=["Risk"],
         )
+        .map(
+            lambda v: {
+                "Accepted": "color:#24734d;font-weight:600",
+                "Rejected": "color:#a14634;font-weight:600",
+                "Assigned": "color:#926119;font-weight:600",
+            }.get(v, "color:#7c8a7f"),
+            subset=["Review"],
+        )
+    )
+    widths = (
+        {"#": 62, "Risk": 78, "Issue": 195, "Loan": 120, "Amount": 108, "Age": 48, "Review": 100}
+        if compact
+        else {
+            "#": 55,
+            "Risk": 85,
+            "Issue": 250,
+            "Loan": 135,
+            "Channel": 80,
+            "Amount": 120,
+            "Age": 60,
+            "Review": 110,
+            "Exception ID": 190,
+        }
+    )
+    chosen = st.dataframe(
+        styled,
+        width="stretch",
+        height=min(640, 38 + 35 * len(rows)),
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key=f"queue_table_{signature}_{page}_{compact}_{st.session_state.get('queue_revision', 0)}",
+        column_config={
+            name: st.column_config.Column(width=w)
+            for name, w in widths.items()
+            if name in frame.columns
+        },
+    )
+    if chosen.selection.rows:
+        select_exception(ids[chosen.selection.rows[0]])
+        st.rerun()
+
+
+def batch_block(row, batch):
+    missing = [p for p in batch["PAYMENTS"] if p["RECEIPT_STATUS"] != "Matched"]
+    equation = [
+        (batch["GROSS_PAISE"], "Gross"),
+        (batch["FEE_PAISE"], "Fees"),
+        (batch["GST_PAISE"], "GST"),
+    ]
+    if batch["REFUND_PAISE"]:
+        # Gross includes negative refund rows; add them back for the collection total.
+        equation[0] = (batch["GROSS_PAISE"] + batch["REFUND_PAISE"], "Gross collections")
+        equation.append((batch["REFUND_PAISE"], "Refunds"))
+    pieces = []
+    for index, (amount, title) in enumerate(equation):
+        if index:
+            pieces.append('<span class="op">−</span>')
+        pieces.append(f"<div><strong>{rupees(amount)}</strong><small>{title}</small></div>")
+    pieces.append(
+        f'<span class="op">=</span><div><strong style="color:#158568">{rupees(batch["NET_PAISE"])}</strong><small>Bank credit</small></div>'
+    )
+    payments = sorted(batch["PAYMENTS"], key=lambda p: p["RECEIPT_STATUS"] == "Matched")
+    table = "".join(
+        f'<tr class="{"miss" if p["RECEIPT_STATUS"] != "Matched" else ""}"><td>{esc(p["PG_PAYMENT_ID"])}</td><td>{esc(p["LOAN_ID"])}</td><td class="num">{rupees(p["GROSS_PAISE"])}</td><td>{esc(p["RECEIPT_STATUS"])}</td></tr>'
+        for p in payments
+    )
+    missing_note = (
+        f"{len(missing)} missing: {esc(row['LOAN_ID'])}" if missing else "All receipts posted"
+    )
+    markup(
+        f'<div class="panel-sh"><span>One settlement, every receipt</span><small>PayFast · {esc(batch["BATCH_ID"])}</small></div>'
+        f'<div class="trio" id="batch-trio"><div><small>Bank credit</small><b>{rupees(batch["BANK_CREDIT_PAISE"])}</b><em>{business_date(batch["VALUE_DATE"])} · {esc(batch["BANK_REF"])}</em></div>'
+        f"<div><small>Gateway batch</small><b>{batch['PAYMENT_COUNT']} payments</b><em>Gross {rupees(batch['GROSS_PAISE'])}</em></div>"
+        f'<div class="warn"><small>Ledger receipts</small><b>{batch["MATCHED_RECEIPTS"]} matched</b><em>{missing_note}</em></div></div>'
+        f'<div class="panel-eq" id="settlement-equation">{"".join(pieces)}</div>'
+        f'<div class="panel-sh"><span>All {batch["PAYMENT_COUNT"]} gateway payments</span><small>Missing receipt first</small></div>'
+        f'<div class="pays" id="batch-payments"><table><thead><tr><th>Payment</th><th>Loan</th><th class="num">Amount</th><th>Receipt</th></tr></thead><tbody>{table}</tbody></table></div>'
+    )
+
+
+def exception_panel(identifier, page_ids):
+    row = analytics.detail(identifier)
+    with st.container(border=True, key="panel_detail", height=900):
+        if not row:
+            markup(
+                '<div class="empty-state"><strong>Not in the current run</strong>This exception was resolved or the run changed. Choose another row.</div>'
+            )
+            st.button("Close", on_click=close_panel, key="panel_close_missing")
+            return
+        position = page_ids.index(identifier) if identifier in page_ids else -1
+        head = st.columns([3, 0.6, 0.6, 0.6], gap="small", vertical_alignment="center")
+        head[0].caption(
+            f"{position + 1} of {len(page_ids)} on this page"
+            if position >= 0
+            else "Not in the current view"
+        )
+        head[1].button(
+            "",
+            icon=":material/keyboard_arrow_up:",
+            key="panel_prev",
+            help="Previous exception",
+            disabled=position <= 0,
+            on_click=select_exception,
+            args=(page_ids[position - 1] if position > 0 else identifier,),
+            width="stretch",
+        )
+        head[2].button(
+            "",
+            icon=":material/keyboard_arrow_down:",
+            key="panel_next",
+            help="Next exception",
+            disabled=position < 0 or position >= len(page_ids) - 1,
+            on_click=select_exception,
+            args=(page_ids[position + 1] if 0 <= position < len(page_ids) - 1 else identifier,),
+            width="stretch",
+        )
+        head[3].button(
+            "",
+            icon=":material/close:",
+            key="panel_close",
+            help="Close",
+            on_click=close_panel,
+            width="stretch",
+        )
+        evidence = json.loads(row["EVIDENCE"])
+        records = analytics.evidence_records(evidence)
+        customer = next(
+            (r.get("CUSTOMER_NAME") for r in records.get("Ledger", []) if r.get("CUSTOMER_NAME")),
+            "",
+        )
+        high = row["RISK_WEIGHT"] >= 5
         markup(
-            '<div class="settlement-equation" id="settlement-equation">'
-            + "".join(pieces)
+            f'<div class="panel-title"><span class="chip {"red" if high else "amber"}">{"High risk" if high else "Needs review"}</span><span class="chip">{esc(label(row["CATEGORY"]))}</span><span class="chip">{esc(row["EXCEPTION_ID"])}</span></div>'
+            f'<div class="panel-amount">{rupees(row["AMOUNT_PAISE"])}</div>'
+            f'<div class="panel-meta"><div><small>Loan</small><span>{esc(row["LOAN_ID"] or "Unidentified")}</span></div><div><small>Customer</small><span>{esc(customer or "—")}</span></div>'
+            f"<div><small>Channel · age</small><span>{esc(row['CHANNEL'])} · {row['AGE_BUSINESS_DAYS']} days</span></div><div><small>Risk weight</small><span>{row['RISK_WEIGHT']}</span></div></div>"
+        )
+        explanation = row["EXPLANATION"] or row["SUGGESTED_ACTION"]
+        markup(
+            f'<div class="explanation" id="explanation-callout"><div class="explanation-label">What the evidence tells us · written inside Exasol</div>{esc(explanation)}</div>'
+        )
+        difference = {
+            "MISSING_IN_LEDGER": "The bank batch reconciles, but this gateway payment is missing from the ledger.",
+            "PARTIAL_PAYMENT": f"The ledger shows {rupees(evidence['amount_paise'])}; the bank candidate contains {rupees(evidence.get('bank_paise'))}.",
+            "NACH_BOUNCE_MISPOSTED": "The ledger status is PAID, while the NACH return reports a failed collection.",
+            "DUPLICATE_POSTING": "Two ledger receipts share one reference, loan and amount, but there is only one bank credit.",
+            "NAME_MISMATCH": "The candidate amount agrees, but payer or reference checks did not support an automatic match.",
+        }.get(row["CATEGORY"])
+        if difference:
+            markup(f'<div class="difference">{esc(difference)}</div>')
+        batch = analytics.batch_evidence(evidence) if row["CATEGORY"] == "MISSING_IN_LEDGER" else {}
+        if batch:
+            batch_block(row, batch)
+        shown = [
+            name
+            for name in ("Ledger", "Bank", "Gateway", "NACH")
+            if records.get(name)
+            or name in ("Ledger", "Bank")
+            or (name == "Gateway" and row["CHANNEL"] == "PG")
+        ]
+        markup(
+            '<div class="panel-sh"><span>Source records</span><small>Amounts in rupees</small></div><div class="panel-cards">'
+            + "".join(source_card(name, records.get(name, []), row["CATEGORY"]) for name in shown)
             + "</div>"
         )
-    explanation = row["EXPLANATION"] or row["SUGGESTED_ACTION"]
-    markup(
-        f'<div class="explanation" id="explanation-callout"><div class="explanation-label">What the evidence tells us</div>{esc(explanation)}</div>'
-    )
-    difference = {
-        "MISSING_IN_LEDGER": "The bank batch reconciles, but this gateway payment is missing from the ledger.",
-        "PARTIAL_PAYMENT": f"The ledger shows {rupees(evidence['amount_paise'])}; the bank candidate contains {rupees(evidence.get('bank_paise'))}.",
-        "NACH_BOUNCE_MISPOSTED": "The ledger status is PAID, while the NACH return reports a failed collection.",
-        "NAME_MISMATCH": "The candidate amount agrees, but payer or reference checks did not support an automatic match.",
-    }.get(row["CATEGORY"])
-    if difference:
-        markup(f'<div class="difference">{esc(difference)}</div>')
-    section("Source comparison", "Amounts shown in rupees")
-    records = analytics.evidence_records(evidence)
-    # Two columns keep long references readable on a laptop; narrow screens stack them.
-    for names in () if batch else (("Ledger", "Bank"), ("Gateway", "NACH")):
-        columns = st.columns(2, gap="medium")
-        for column, name in zip(columns, names, strict=True):
-            with column:
-                markup(source_card(name, records.get(name, []), row["CATEGORY"]))
-    if batch:
-        with st.expander(f"Inspect all {batch['PAYMENT_COUNT']} gateway payments", expanded=False):
-            st.dataframe(
-                [
-                    {
-                        "Payment": p["PG_PAYMENT_ID"],
-                        "Loan": p["LOAN_ID"],
-                        "Amount": rupees(p["GROSS_PAISE"]),
-                        "Receipt": p["RECEIPT_STATUS"],
-                    }
-                    for p in batch["PAYMENTS"]
-                ],
-                hide_index=True,
-                width="stretch",
-                height=350,
-            )
-        with st.expander("Bank narration and original source records"):
-            st.json(display_evidence(records))
-    with st.container(border=True, key="panel_decision"):
-        section("Record a decision", "Saved to the Exasol audit trail")
-        st.caption(
-            "Accepting a recommendation records your review. Posting or reversing a real receipt requires a separate accounting approval."
+        decision_form(identifier, row)
+        with st.expander("Structured evidence & references"):
+            st.json(display_evidence(evidence))
+
+
+def decision_form(identifier, row):
+    with st.container(key="panel_decision"):
+        markup(
+            '<div class="panel-sh"><span>Record a decision</span><small>Saved to the Exasol audit trail</small></div>'
         )
         with st.form("review_decision", clear_on_submit=False):
             left, right = st.columns(2)
@@ -823,7 +970,7 @@ def exception_detail(data):
             note = st.text_area(
                 "Decision note",
                 placeholder="Add the checks you performed or the next step.",
-                height=90,
+                height=80,
             )
             buttons = st.columns(3)
             accept = buttons[0].form_submit_button(
@@ -845,17 +992,24 @@ def exception_detail(data):
                     identifier_saved = analytics.decision(
                         identifier, action, analyst, assignee, note
                     )
-                    st.toast(
-                        "Decision saved to Exasol · " + identifier_saved[:8],
-                        icon=":material/check_circle:",
-                    )
-                    st.success("Decision saved to the Exasol audit trail.")
+                    st.cache_data.clear()
+                    # Rerun so the queue row and the summary strip show the new review state.
+                    st.session_state["decision_saved"] = (identifier, identifier_saved)
+                    st.rerun()
+        saved = st.session_state.get("decision_saved")
+        if saved and saved[0] == identifier:
+            st.session_state.pop("decision_saved")
+            st.toast("Decision saved to Exasol · " + saved[1][:8], icon=":material/check_circle:")
+            st.success("Decision saved to the Exasol audit trail.")
+        st.caption(
+            "Accepting records your review. Posting or reversing a real receipt still needs a separate accounting approval."
+        )
         audit = query(
             "SELECT decision_action,analyst,assignee,note,CONVERT_TZ(created_at,DBTIMEZONE,'Asia/Kolkata') created_at FROM MILAAN_AUDIT.DECISION WHERE exception_id={id!s} AND run_id={run!s} ORDER BY created_at DESC LIMIT 10",
             {"id": identifier, "run": row["RUN_ID"]},
         )
         if audit:
-            section("Recent review activity")
+            markup('<div class="panel-sh"><span>Recent review activity</span></div>')
             st.dataframe(
                 [
                     {
@@ -870,8 +1024,68 @@ def exception_detail(data):
                 hide_index=True,
                 width="stretch",
             )
-    with st.expander("Structured evidence & references"):
-        st.json(display_evidence(evidence))
+
+
+def source_card(title, records, category):
+    key_missing = (
+        title == "Ledger" and category in ("MISSING_IN_LEDGER", "UNIDENTIFIED_CREDIT")
+    ) or (title == "Bank" and category in ("MISSING_IN_BANK", "NACH_BOUNCE_MISPOSTED"))
+    if not records:
+        text = {
+            "Ledger": "No receipt in the ledger for this gateway payment. That is the break."
+            if category == "MISSING_IN_LEDGER"
+            else "No ledger receipt passed the matching rules for this credit."
+            if category == "UNIDENTIFIED_CREDIT"
+            else "No linked ledger record.",
+            "Bank": "No bank credit satisfies the reference, amount and business-day checks. That is the break."
+            if category == "MISSING_IN_BANK"
+            else "No credit: the mandate debit was returned."
+            if category == "NACH_BOUNCE_MISPOSTED"
+            else "No linked bank record.",
+            "Gateway": "Not a gateway payment.",
+            "NACH": "No NACH return for this item.",
+        }[title]
+        return f'<div class="src-card {"missing" if key_missing else ""}"><div class="src-head">{esc(title)}<span class="chip {"amber" if key_missing else ""}">No record</span></div><div class="src-none">{esc(text)}</div></div>'
+    field_names = {
+        "LEDGER_ID": "Receipt ID",
+        "LOAN_ID": "Loan",
+        "CUSTOMER_NAME": "Customer",
+        "EMI_DUE_DATE": "EMI due",
+        "AMOUNT_PAISE": "Amount",
+        "EXTERNAL_REF": "Reference",
+        "POSTED_DATE": "Posted",
+        "CREDIT_PAISE": "Bank credit",
+        "DEBIT_PAISE": "Bank debit",
+        "GROSS_PAISE": "Gross",
+        "FEE_PAISE": "Gateway fee",
+        "GST_ON_FEE_PAISE": "GST on fee",
+        "NET_PAISE": "Net",
+        "BANK_TXN_ID": "Transaction ID",
+        "BANK_REF": "Bank reference",
+        "PG_PAYMENT_ID": "Payment ID",
+        "ORDER_REF": "Loan reference",
+        "SETTLEMENT_BATCH_ID": "Batch",
+        "SETTLEMENT_UTR": "Settlement ref",
+        "NARRATION": "Narration",
+        "UMRN": "Mandate (UMRN)",
+    }
+    body = ""
+    for record in records:
+        for key, value in record.items():
+            if key == "DEBIT_PAISE" and not value:
+                continue
+            if key.endswith("PAISE"):
+                value = rupees(value)
+            elif key.endswith("DATE"):
+                value = business_date(value)
+            attention = (
+                (key in ("STATUS", "RETURN_REASON") and category == "NACH_BOUNCE_MISPOSTED")
+                or (key in ("AMOUNT_PAISE", "CREDIT_PAISE") and category == "PARTIAL_PAYMENT")
+                or (key == "LEDGER_ID" and category == "DUPLICATE_POSTING")
+            )
+            name = field_names.get(key, key.replace("_", " ").capitalize())
+            body += f'<div class="src-f {"att" if attention else ""}"><small>{esc(name)}</small><span>{esc(value)}</span></div>'
+    return f'<div class="src-card"><div class="src-head">{esc(title)}<span class="chip green">Record found</span></div><div class="src-body">{body}</div></div>'
 
 
 def accuracy(data):

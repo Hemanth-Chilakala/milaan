@@ -79,6 +79,103 @@ def exceptions(category="All", channel="All", age="All", amount="All", offset=0)
     )
 
 
+AGE_BANDS = {
+    "0–1": "BETWEEN 0 AND 1",
+    "2–3": "BETWEEN 2 AND 3",
+    "4–7": "BETWEEN 4 AND 7",
+    "8+": ">7",
+}
+AMOUNT_BANDS = {
+    "Below ₹10,000": "<1000000",
+    "₹10,000–₹25,000": "BETWEEN 1000000 AND 2500000",
+    "Above ₹25,000": ">2500000",
+}
+REVIEW_STATES = {
+    "Not reviewed": "IS NULL",
+    "Accepted": "='ACCEPT'",
+    "Rejected": "='REJECT'",
+    "Assigned": "='ASSIGN'",
+}
+LATEST_REVIEW = "latest_review AS (SELECT run_id,exception_id,decision_action,assignee FROM MILAAN_AUDIT.DECISION QUALIFY ROW_NUMBER() OVER (PARTITION BY run_id,exception_id ORDER BY created_at DESC,decision_id DESC)=1)"
+
+
+def queue_rows(
+    category="All", channel="All", age="All", amount="All", review="All", search="", offset=0
+) -> list:
+    """One page of the exceptions queue, with each row's overall priority rank and the filtered total."""
+    if int(offset) < 0:
+        raise ValueError("Page offset must be nonnegative")
+    where, params = ["1=1"], {"offset": int(offset)}
+    if category != "All":
+        where.append("r.category={category!s}")
+        params["category"] = category
+    if channel != "All":
+        where.append("r.channel={channel!s}")
+        params["channel"] = channel
+    if age in AGE_BANDS:
+        where.append("r.age_business_days " + AGE_BANDS[age])
+    if amount in AMOUNT_BANDS:
+        where.append("r.amount_paise " + AMOUNT_BANDS[amount])
+    if review in REVIEW_STATES:
+        where.append("a.decision_action " + REVIEW_STATES[review])
+    search = (search or "").strip().upper()
+    if search:
+        params["search"] = "%" + search.replace("%", "").replace("_", "") + "%"
+        where.append(
+            "(UPPER(r.exception_id) LIKE {search!s} OR UPPER(r.loan_id) LIKE {search!s} OR UPPER(r.txn_key) LIKE {search!s} OR UPPER(r.evidence) LIKE {search!s})"
+        )
+    return query(
+        'WITH ranked AS (SELECT e.*,ROW_NUMBER() OVER (ORDER BY e.priority_score DESC,e.exception_id) priority_rank FROM MILAAN_RES."EXCEPTION" e), '
+        + LATEST_REVIEW
+        + " SELECT r.exception_id,r.run_id,r.category,r.loan_id,r.channel,r.amount_paise,r.age_business_days,r.risk_weight,r.priority_score,r.priority_rank,a.decision_action review_action,a.assignee review_assignee,COUNT(*) OVER () total_rows FROM ranked r LEFT JOIN latest_review a ON r.exception_id=a.exception_id AND r.run_id=a.run_id WHERE "
+        + " AND ".join(where)
+        + " ORDER BY r.priority_rank LIMIT 50 OFFSET {offset!d}",
+        params,
+    )
+
+
+def queue_summary() -> dict:
+    """Counts behind the queue's summary strip, issue tabs and filter menus."""
+    categories = query(
+        'SELECT category,COUNT(*) N,COALESCE(SUM(amount_paise),0) AMOUNT_PAISE,MAX(risk_weight) RISK_WEIGHT FROM MILAAN_RES."EXCEPTION" GROUP BY category ORDER BY N DESC,category'
+    )
+    reviewed = query(
+        "WITH "
+        + LATEST_REVIEW
+        + ' SELECT COUNT(*) N FROM MILAAN_RES."EXCEPTION" e JOIN latest_review a ON e.exception_id=a.exception_id AND e.run_id=a.run_id'
+    )[0]["N"]
+    return {"CATEGORIES": categories, "REVIEWED": reviewed}
+
+
+def filter_counts(category="All") -> dict:
+    """Rows per channel, age band and amount band within the selected issue."""
+    where, params = "1=1", {}
+    if category != "All":
+        where, params = "category={category!s}", {"category": category}
+    columns = [
+        f"SUM(CASE WHEN channel='{c}' THEN 1 ELSE 0 END) \"ch:{c}\""
+        for c in ("UPI", "NACH", "PG", "NEFT")
+    ]
+    columns += [
+        f'SUM(CASE WHEN age_business_days {sql} THEN 1 ELSE 0 END) "age:{name}"'
+        for name, sql in AGE_BANDS.items()
+    ]
+    columns += [
+        f'SUM(CASE WHEN amount_paise {sql} THEN 1 ELSE 0 END) "amt:{name}"'
+        for name, sql in AMOUNT_BANDS.items()
+    ]
+    row = query(
+        'SELECT COUNT(*) "all",'
+        + ",".join(columns)
+        + ' FROM MILAAN_RES."EXCEPTION" WHERE '
+        + where,
+        params,
+    )[0]
+    return {
+        key.lower() if key.upper() == "ALL" else key: int(value or 0) for key, value in row.items()
+    }
+
+
 def detail(exception_id: str) -> dict:
     rows = query(
         'SELECT e.*,x.explanation FROM MILAAN_RES."EXCEPTION" e LEFT JOIN MILAAN_RES.EXPLANATION x ON e.exception_id=x.exception_id WHERE e.exception_id={id!s}',
