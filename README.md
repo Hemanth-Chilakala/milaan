@@ -8,6 +8,8 @@ Help an NBFC reconciliation analyst move from chasing receipts to reviewing the 
 
 The Singleton · Hemanth Chilakala · ExaThon India 2026 · Track 1: Money, Risk & Regulation.
 
+**Award:** Milaan won **Biggest Impact Idea** at ExaThon India 2026, organised by Exasol. See [HACKATHON_RESULT.md](HACKATHON_RESULT.md).
+
 ## Problem statement
 
 A reconciliation analyst at a mid-sized Indian NBFC can't close the day's books on time because UPI, NACH and payment-gateway settlement files arrive in different formats with mismatched references, so they chase breaks by hand in Excel. If this worked, they'd close the books before noon and spend their time only on the exceptions that actually matter.
@@ -19,8 +21,10 @@ References, settlement dates and gross versus net amounts disagree. Batch credit
 **[Watch the demo video (2:10)](https://drive.google.com/file/d/1kGAxMMSWJb37wQ_lMM5eHd7PreDVZaOq/view?usp=sharing)** · [Download MP4](docs/video/demo.mp4) · [Narration script](docs/video/script.md) · [Deck PDF](docs/deck/milaan_deck.pdf) · [PowerPoint](docs/deck/milaan_deck.pptx)
 
 ![Close overview](docs/screenshots/home.png)
-![Exception evidence](docs/screenshots/detail.png)
-![Priority queue](docs/screenshots/queue.png)
+![Exceptions queue with the evidence panel open](docs/screenshots/queue.png)
+![Source records for the 37-payment batch](docs/screenshots/detail.png)
+
+Selecting a row in the exceptions queue opens its evidence in a panel beside the queue: the amount, the explanation written inside Exasol, the source records side by side, the review buttons and the review history. The panel's arrows step through the queue without leaving the page. The close-overview screenshot predates this change, so its sidebar still lists the former separate Exception detail page.
 
 The demo video is edited from real dashboard recordings. Recorded segments are sped up in the edit and labelled as such on screen; the headline timings quoted in the narration are the unrecorded benchmark figures above. Music, voice and font credits are listed in [docs/video/credits.md](docs/video/credits.md).
 
@@ -77,7 +81,7 @@ Requirements: Python 3.12, Podman, and passwordless sudo for the verified contai
 
 ### Option A: Codespaces
 
-After publication, click the Codespaces badge. The devcontainer installs the launcher and Python dependencies. For an existing Codespace, open this folder as the workspace and run `bash .devcontainer/post-create.sh`; adding a devcontainer to a subfolder does not rebuild the parent workspace.
+Click the Codespaces badge. The devcontainer installs the launcher and Python dependencies. For an existing Codespace, open this folder as the workspace and run `bash .devcontainer/post-create.sh`; adding a devcontainer to a subfolder does not rebuild the parent workspace.
 
 Review the [Exasol Personal EULA](https://www.exasol.com/terms-and-conditions/#h-exasol-personal-end-user-license-agreement), then run:
 
@@ -189,7 +193,7 @@ make lint test
 .venv/bin/python -m pytest -m db
 ```
 
-Database tests replace active demo tables with a small synthetic fixture. Reload your demo dataset afterward. Tests cover known links, every break type, conflict rejection, batch evidence, auditing and repeatability. CI runs lint and the non-database tests; hosted CI status becomes available after publication.
+Database tests replace active demo tables with a small synthetic fixture. Reload your demo dataset afterward. Tests cover known links, every break type, conflict rejection, batch evidence, auditing and repeatability. CI runs lint and the non-database tests on every push.
 
 ## Limitations and validation
 
@@ -205,4 +209,4 @@ MIT, copyright 2026 Hemanth Chilakala. See [LICENSE](LICENSE) and [CONTRIBUTING]
 
 **The Singleton** · **Hemanth Chilakala** ([Hemanth-Chilakala](https://github.com/Hemanth-Chilakala)).
 
-Repository destination: https://github.com/Hemanth-Chilakala/milaan. Development and commit history remain local for handoff; publishing and submission happen separately.
+Repository: https://github.com/Hemanth-Chilakala/milaan.
